@@ -17,6 +17,9 @@
 #include <syslog.h>
 #include <errno.h>
 #include <sys/time.h>
+#ifdef _USE_VALGRIND
+#include <valgrind/memcheck.h>
+#endif
 
 extern void open_syslog(void);
 

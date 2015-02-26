@@ -31,8 +31,11 @@ extern void __error(int excode, const char *fmt, ...);
 __attribute__((format(printf, 3, 4)))
 extern void __message(int dlevel, int level, const char *fmt, ...);
 
+#define dperror(FMT,...)	__message(0,  LOG_ERR,    FMT": %m\n", ##__VA_ARGS__)
+#define warning(FMT,...)	__message(0,  LOG_WARNING,FMT"\n" ,##__VA_ARGS__)
+#define notice(FMT,...)		__message(0,  LOG_NOTICE, FMT"\n" ,##__VA_ARGS__)
 #define info(FMT,...)		__message(0,  LOG_INFO,   FMT"\n" ,##__VA_ARGS__)
 #define debug(DL, FMT,...)	__message(DL, LOG_DEBUG,  FMT"\n" ,##__VA_ARGS__)
-#define notice(FMT,...)		__message(0,  LOG_NOTICE, FMT"\n" ,##__VA_ARGS__)
+#define debug_nocr(DL, FMT,...)	__message(DL, LOG_DEBUG,  FMT     ,##__VA_ARGS__)
 
 #endif /* DEBUG_H */

@@ -33,7 +33,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
-#include <syslog.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <ctype.h>
@@ -48,6 +47,7 @@
 #include <sys/stat.h>
 
 #include "common/cachefilesd.h"
+#include "common/debug.h"
 
 typedef enum objtype {
 	OBJTYPE_INDEX,
@@ -101,7 +101,6 @@ static int ncullable = 0;
 
 static char *cacheroot, *graveyardpath;
 
-static int xopenedlog;
 int stop;
 static int reap, cull, nocull;
 int graveyardfd;
@@ -134,65 +133,6 @@ void help(void)
 
 	exit(2);
 }
-
-static __attribute__((noreturn, format(printf, 2, 3)))
-void __error(int excode, const char *fmt, ...)
-{
-	va_list va;
-
-	if (cfg.no_sys_log) {
-		va_start(va, fmt);
-		vfprintf(stderr, fmt, va);
-		va_end(va);
-	} else {
-		if (!xopenedlog) {
-			openlog("cachefilesd", LOG_PID, LOG_DAEMON);
-			xopenedlog = 1;
-		}
-
-		va_start(va, fmt);
-		vsyslog(LOG_ERR, fmt, va);
-		va_end(va);
-
-		closelog();
-	}
-
-	exit(excode);
-}
-
-#define error(FMT,...)		__error(3, "Internal error: "FMT"\n" ,##__VA_ARGS__)
-#define oserror(FMT,...)	__error(1, FMT": errno %d (%m)\n" ,##__VA_ARGS__ ,errno)
-#define cfgerror(FMT,...)	__error(2, "%s:%d:"FMT"\n", cfg.config_file, lineno ,##__VA_ARGS__)
-#define opterror(FMT,...)	__error(2, FMT"\n" ,##__VA_ARGS__)
-
-static __attribute__((format(printf, 3, 4)))
-void __message(int dlevel, int level, const char *fmt, ...)
-{
-	va_list va;
-
-	if (dlevel <= cfg.debug_level) {
-		if (cfg.no_sys_log) {
-			va_start(va, fmt);
-			vfprintf(stderr, fmt, va);
-			va_end(va);
-		} else {
-			if (!xopenedlog) {
-				openlog("cachefilesd", LOG_PID, LOG_DAEMON);
-				xopenedlog = 1;
-			}
-
-			va_start(va, fmt);
-			vsyslog(level, fmt, va);
-			va_end(va);
-
-			closelog();
-		}
-	}
-}
-
-#define info(FMT,...)		__message(0,  LOG_INFO,   FMT"\n" ,##__VA_ARGS__)
-#define debug(DL, FMT,...)	__message(DL, LOG_DEBUG,  FMT"\n" ,##__VA_ARGS__)
-#define notice(FMT,...)		__message(0,  LOG_NOTICE, FMT"\n" ,##__VA_ARGS__)
 
 static void open_cache(void);
 static void cachefilesd(void) __attribute__((noreturn));
@@ -481,8 +421,7 @@ int main(int argc, char *argv[])
 
 	/* set up a connection to syslog whilst we still can (the bind command
 	 * will give us our own namespace with no /dev/log */
-	openlog("cachefilesd", LOG_PID, LOG_DAEMON);
-	xopenedlog = 1;
+	open_syslog();
 	info("About to bind cache");
 
 	/* now issue the bind command */

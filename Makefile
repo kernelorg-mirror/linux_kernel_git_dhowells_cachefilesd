@@ -1,4 +1,4 @@
-CFLAGS		:= -g -O2 -Wall
+CFLAGS		:= -g -O2 -std=gnu99 -D_GNU_SOURCE -Wall
 INSTALL		:= install
 DESTDIR		:=
 ETCDIR		:= /etc
@@ -37,10 +37,17 @@ endif
 # Build stuff
 #
 ###############################################################################
+SOURCES		:= $(wildcard *.c common/*.c)
+OBJS		:= $(subst .c,.o,$(SOURCES))
+BINS		:= $(subst .c,,$(wildcard *.c))
+CPPFLAGS	+= -MMD -I.
+
 all: cachefilesd
 
-cachefilesd: cachefilesd.c Makefile
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+cachefilesd: Makefile $(OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(subst $<,,$^)
+
+include $(wildcard *.d common/*.d)
 
 ###############################################################################
 #
@@ -63,7 +70,7 @@ install: all
 ###############################################################################
 clean:
 	$(RM) cachefilesd
-	$(RM) *.o *~
+	$(RM) $(OBJS) $(BINS) *~ *.d common/*.d
 	$(RM) debugfiles.list debugsources.list
 
 distclean: clean

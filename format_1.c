@@ -1,0 +1,931 @@
+/* Format 1 cache handling.
+ *
+ * Copyright (C) 2006-2007 Red Hat, Inc. All Rights Reserved.
+ * Written by David Howells (dhowells@redhat.com)
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public Licence
+ * as published by the Free Software Foundation; either version
+ * 2 of the Licence, or (at your option) any later version.
+ */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <ctype.h>
+#include <errno.h>
+#include <dirent.h>
+#include <time.h>
+#include <poll.h>
+#include <sys/inotify.h>
+#include <sys/time.h>
+#include <sys/vfs.h>
+#include <sys/stat.h>
+
+#include "common/cachefilesd.h"
+#include "common/debug.h"
+
+typedef enum objtype {
+	OBJTYPE_INDEX,
+	OBJTYPE_DATA,
+	OBJTYPE_SPECIAL,
+	OBJTYPE_INTERMEDIATE,
+} objtype_t;
+
+struct object {
+	struct object	*parent;	/* parent dir of this object (or NULL) */
+	struct object	*children;	/* children of this object */
+	struct object	*next;		/* next child of parent */
+	struct object	*prev;		/* previous child of parent */
+	DIR		*dir;		/* this object's directory (or NULL for data obj) */
+	ino_t		ino;		/* inode number of this object */
+	int		usage;		/* number of users of this object */
+	char		empty;		/* T if directory empty */
+	char		new;		/* T if object new */
+	char		cullable;	/* T if object now cullable */
+	objtype_t	type;		/* type of object */
+	time_t		atime;		/* last access time on this object */
+	char		name[1];	/* name of this object */
+};
+
+/* cache root representation */
+static struct object root = {
+	.parent		= NULL,
+	.usage		= 2,
+	.type		= OBJTYPE_INDEX,
+};
+
+static int nobjects = 1;
+static int nopendir = 0;
+
+/* current scan point */
+static struct object *scan = &root;
+
+/* ranked order of cullable objects
+ * - we have two tables: one we're building and one that's full of ready to be
+ *   culled objects
+ */
+static struct object **cullbuild;
+static struct object **cullready;
+
+static int oldest_build = -1;
+static int oldest_ready = -1;
+static int ncullable = 0;
+
+
+static bool cull;
+
+static void open_cache(void);
+static bool is_object_in_use(const char *filename);
+static void cull_file(const char *filename);
+static void build_cull_table(void);
+static void decant_cull_table(void);
+static void insert_into_cull_table(struct object *object);
+static void put_object(struct object *object);
+static struct object *create_object(struct object *parent, const char *name, struct stat64 *st);
+static void destroy_unexpected_object(struct object *parent, struct dirent *de);
+static int get_dir_fd(struct object *dir);
+static void cull_object(struct object *object);
+static void cull_objects(void);
+
+/*****************************************************************************/
+/*
+ * open the cache directories
+ */
+static void open_cache(void)
+{
+	char buffer[PATH_MAX + 1];
+
+	/* open the cache directory so we can scan it */
+	snprintf(buffer, PATH_MAX, "%s/cache", cfg.cache_root);
+
+	root.dir = opendir(buffer);
+	if (!root.dir)
+		oserror("Unable to open cache directory");
+	nopendir++;
+
+	/* open the graveyard so we can set a notification on it */
+	open_graveyard();
+}
+
+/*****************************************************************************/
+/*
+ * manage the cache
+ */
+void format_1_cachefilesd(void)
+{
+	sigset_t sigs, osigs;
+
+	struct pollfd pollfds[1] = {
+		[0] = {
+			.fd	= cachefd,
+			.events	= POLLIN,
+		},
+	};
+
+	notice("Daemon Started");
+
+	/* allocate the cull tables */
+	if (!cfg.dont_cull) {
+		cullbuild = calloc(cfg.culltable_size, sizeof(cullbuild[0]));
+		if (!cullbuild)
+			oserror("calloc");
+
+		cullready = calloc(cfg.culltable_size, sizeof(cullready[0]));
+		if (!cullready)
+			oserror("calloc");
+	}
+
+	/* open the cache directories */
+	open_cache();
+
+	/* we need to disable I/O and termination signals so they're only
+	 * caught at appropriate times
+	 */
+	sigemptyset(&sigs);
+	sigaddset(&sigs, SIGIO);
+	sigaddset(&sigs, SIGINT);
+	sigaddset(&sigs, SIGTERM);
+
+	/* check the graveyard for graves */
+	reap_graveyard();
+
+	while (!stop) {
+		read_cache_state();
+
+		/* sleep without racing on reap and cull with the signal
+		 * handlers */
+		if (!scan && !reap && !cull) {
+			if (sigprocmask(SIG_BLOCK, &sigs, &osigs) < 0)
+				oserror("Unable to block signals");
+
+			if (!reap && !cull) {
+				if (ppoll(pollfds, 1, NULL, &osigs) < 0 &&
+				    errno != EINTR)
+					oserror("Unable to suspend process");
+			}
+
+			if (sigprocmask(SIG_UNBLOCK, &sigs, NULL) < 0)
+				oserror("Unable to unblock signals");
+
+			read_cache_state();
+		}
+
+		if (cfg.dont_cull) {
+			cull = 0;
+		} else {
+			if (jumpstart_scan) {
+				jumpstart_scan = 0;
+				if (!stop && !scan) {
+					debug(1, "Refilling cull table");
+					root.usage++;
+					scan = &root;
+				}
+			}
+
+			if (cull) {
+				if (oldest_ready >= 0)
+					cull_objects();
+				else if (oldest_build < 0)
+					jumpstart_scan = 1;
+			}
+
+			if (scan)
+				build_cull_table();
+
+			if (!scan && oldest_ready < 0 && oldest_build >= 0)
+				decant_cull_table();
+		}
+
+		if (reap)
+			reap_graveyard();
+	}
+
+	notice("Daemon Terminated");
+	exit(0);
+}
+
+/*****************************************************************************/
+/*
+ * find out if an object in the current working directory is in use
+ */
+static bool is_object_in_use(const char *filename)
+{
+	char buffer[NAME_MAX + 30];
+	int ret, n;
+
+	n = sprintf(buffer, "inuse %s", filename);
+
+	/* command the module */
+	ret = write(cachefd, buffer, n);
+	if (ret < 0 && errno != ESTALE && errno != ENOENT && errno != EBUSY)
+		oserror("Failed to check object's in-use state");
+
+	return ret < 0 && errno == EBUSY ? true : false;
+}
+
+/*****************************************************************************/
+/*
+ * cull a file representing an object in the current working directory
+ * - requests CacheFiles rename the object "<cwd>/filename" to the graveyard
+ */
+static void cull_file(const char *filename)
+{
+	char buffer[NAME_MAX + 30];
+	int ret, n;
+
+	n = sprintf(buffer, "cull %s", filename);
+
+	/* command the module */
+	ret = write(cachefd, buffer, n);
+	if (ret < 0 && errno != ESTALE && errno != ENOENT && errno != EBUSY)
+		oserror("Failed to cull object");
+}
+
+/*****************************************************************************/
+/*
+ * create an object from a name and stat details and attach to the parent, if
+ * it doesn't already exist
+ */
+static struct object *create_object(struct object *parent,
+				    const char *name,
+				    struct stat64 *st)
+{
+	struct object *object, *p, *pr;
+	int len;
+
+	/* see if the parent object already holds a representation of this
+	 * one */
+	pr = NULL;
+	for (p = parent->children; p; pr = p, p = p->next) {
+		if (p->ino <= st->st_ino) {
+			if (p->ino == st->st_ino) {
+				/* it does */
+				p->usage++;
+				return p;
+			}
+
+			break;
+		}
+	}
+
+	/* allocate the object
+	 * - note that struct object reserves space for NUL directly
+	 */
+	len = strlen(name);
+
+	object = calloc(1, sizeof(struct object) + len);
+	if (!object)
+		oserror("Unable to alloc object");
+
+	object->usage = 1;
+	object->new = 1;
+
+	object->ino = st->st_ino;
+	object->atime = st->st_atime;
+	memcpy(object->name, name, len + 1);
+
+	switch (object->name[0]) {
+	case 'I':
+	case 'J':
+		object->type = OBJTYPE_INDEX;
+		break;
+	case 'D':
+	case 'E':
+		object->type = OBJTYPE_DATA;
+		break;
+	case 'S':
+	case 'T':
+		object->type = OBJTYPE_SPECIAL;
+		break;
+	case '+':
+	case '@':
+		object->type = OBJTYPE_INTERMEDIATE;
+		break;
+	default:
+		error("Unexpected file type '%c'", object->name[0]);
+	}
+
+	/* link into the parent's list */
+	parent->usage++;
+	object->parent = parent;
+	object->prev = pr;
+	object->next = p;
+	if (pr)
+		pr->next = object;
+	else
+		parent->children = object;
+	if (p)
+		p->prev = object;
+
+	nobjects++;
+	return object;
+}
+
+/*****************************************************************************/
+/*
+ * free up an object, unlinking it from its parent
+ */
+static void put_object(struct object *object)
+{
+	struct object *parent;
+
+	if (--object->usage > 0)
+		return;
+
+	nobjects--;
+
+	if (object->cullable)
+		ncullable--;
+
+	/* destroy the object */
+	if (object == &root)
+		error("Can't destroy root object representation");
+
+	if (object->children)
+		error("Destroying object with children: '%s'", object->name);
+
+	if (object->dir) {
+		closedir(object->dir);
+		nopendir--;
+	}
+
+	if (object->prev)
+		object->prev->next = object->next;
+	else
+		object->parent->children = object->next;
+
+	if (object->next)
+		object->next->prev = object->prev;
+
+	parent = object->parent;
+
+	memset(object, 0x6d, sizeof(struct object));
+	free(object);
+
+	if (parent)
+		put_object(parent);
+}
+
+/*****************************************************************************/
+/*
+ * destroy an unexpected object
+ */
+static void destroy_unexpected_object(struct object *parent, struct dirent *de)
+{
+	static unsigned uniquifier;
+	struct timeval tv;
+	char namebuf[40];
+	int fd;
+
+	fd = dirfd(parent->dir);
+
+	if (de->d_type != DT_DIR) {
+		if (unlinkat(fd, de->d_name, 0) < 0 &&
+		    errno != ENOENT)
+			oserror("Unable to unlink unexpectedly named file: %s",
+				de->d_name);
+	}
+	else {
+		gettimeofday(&tv, NULL);
+		sprintf(namebuf, "x%lxx%xx", tv.tv_sec, uniquifier++);
+
+		if (renameat(fd, de->d_name, graveyardfd, namebuf) < 0 &&
+		    errno != ENOENT)
+			oserror("Unable to rename unexpectedly named file: %s",
+				de->d_name);
+	}
+}
+
+/*****************************************************************************/
+/*
+ * insert an object into the cull table if its old enough
+ */
+static void insert_into_cull_table(struct object *object)
+{
+	int y, o, m;
+
+	if (!object)
+		error("NULL object pointer");
+
+	/* just insert if table is empty */
+	if (oldest_build == -1) {
+		object->usage++;
+		oldest_build = 0;
+		cullbuild[0] = object;
+		return;
+	}
+
+	/* insert somewhere if table is not full */
+	if (oldest_build < cfg.culltable_size - 1) {
+		object->usage++;
+		oldest_build++;
+
+		/* just insert at end if new oldest object */
+		if (object->atime <= cullbuild[oldest_build - 1]->atime) {
+			cullbuild[oldest_build] = object;
+			return;
+		}
+
+		/* insert at front if new newest object */
+		if (object->atime > cullbuild[0]->atime) {
+			memmove(&cullbuild[1],
+				&cullbuild[0],
+				oldest_build * sizeof(cullbuild[0]));
+
+			cullbuild[0] = object;
+			return;
+		}
+
+		/* if only two objects in list then insert between them */
+		if (oldest_build == 2) {
+			cullbuild[2] = cullbuild[1];
+			cullbuild[1] = object;
+			return;
+		}
+
+		/* insert somewhere in between front and back elements
+		 * of a three object list
+		 * - oldest_build == #objects_currently_in_list
+		 */
+		y = 1;
+		o = oldest_build - 1;
+
+		do {
+			m = (y + o) / 2;
+
+			if (object->atime > cullbuild[m]->atime)
+				o = m;
+			else
+				y = m + 1;
+
+		} while (y < o);
+
+		memmove(&cullbuild[y + 1],
+			&cullbuild[y],
+			(oldest_build - y) * sizeof(cullbuild[0]));
+
+		cullbuild[y] = object;
+		return;
+	}
+
+	/* if table is full then insert only if older than newest */
+	if (oldest_build > cfg.culltable_size - 1)
+		error("Cull table overfull");
+
+	if (object->atime >= cullbuild[0]->atime)
+		return;
+
+	/* newest object in table will be displaced by this one */
+	put_object(cullbuild[0]);
+	cullbuild[0] = (void *)(0x6b000000 | __LINE__);
+	object->usage++;
+
+	/* place directly in first slot if second is older */
+	if (object->atime >= cullbuild[1]->atime) {
+		cullbuild[0] = object;
+		return;
+	}
+
+	/* shift everything up one if older than oldest */
+	if (object->atime <= cullbuild[cfg.culltable_size - 1]->atime) {
+		memmove(&cullbuild[0],
+			&cullbuild[1],
+			(cfg.culltable_size - 1) * sizeof(cullbuild[0]));
+
+		cullbuild[cfg.culltable_size - 1] = object;
+		return;
+	}
+
+	/* search the table to find the insertion point
+	 * - it will be between the first and last the slots
+	 * - we know second is younger
+	 */
+	cullbuild[0] = cullbuild[1];
+
+	y = 2;
+	o = cfg.culltable_size - 1;
+
+	do {
+		m = (y + o) / 2;
+
+		if (object->atime >= cullbuild[m]->atime)
+			o = m;
+		else
+			y = m + 1;
+
+	} while (y < o);
+
+	if (y == 2) {
+		cullbuild[1] = object;
+		return;
+	}
+
+	memmove(&cullbuild[1],
+		&cullbuild[2],
+		(y - 2) * sizeof(cullbuild[0]));
+
+	cullbuild[y - 1] = object;
+}
+
+/*****************************************************************************/
+/*
+ * do the next step in building up the cull table
+ */
+static void build_cull_table(void)
+{
+	struct dirent dirent, *de;
+	struct object *curr, *child;
+	struct stat64 st;
+	int loop, fd;
+
+	curr = scan;
+
+	if (!curr->dir) {
+		curr->empty = 1;
+
+		fd = openat(dirfd(curr->parent->dir), curr->name, O_DIRECTORY);
+		if (fd < 0) {
+			if (errno != ENOENT)
+				oserror("Failed to open directory");
+			goto dir_read_complete;
+		}
+
+		curr->dir = fdopendir(fd);
+		if (!curr->dir)
+			oserror("Failed to open directory");
+
+		nopendir++;
+	}
+
+	debug(2, "--> build_cull_table({%s})", curr->name);
+
+	if (fchdir(dirfd(curr->dir)) < 0)
+		oserror("Failed to change current directory");
+
+next:
+	/* read the next directory entry */
+	if (readdir_r(curr->dir, &dirent, &de) < 0) {
+		if (errno == ENOENT)
+			goto dir_read_complete;
+		oserror("Unable to read directory");
+	}
+
+	if (de == NULL)
+		goto dir_read_complete;
+
+	if (dirent.d_name[0] == '.') {
+		if (!dirent.d_name[1] ||
+		    (dirent.d_name[1] == '.' && !dirent.d_name[2]))
+			goto next;
+	}
+
+	debug(2, "readdir '%s'", dirent.d_name);
+
+	switch (dirent.d_type) {
+	case DT_UNKNOWN:
+	case DT_DIR:
+	case DT_REG:
+		break;
+	default:
+		oserror("readdir returned unsupported type %d", dirent.d_type);
+	}
+
+	/* delete any funny looking files */
+	if (memchr("IDSJET+@", dirent.d_name[0], 8) == NULL)
+		goto found_unexpected_object;
+
+	/* see if this object is already known to us */
+	if (fstatat64(dirfd(curr->dir), dirent.d_name, &st, 0) < 0) {
+		if (errno == ENOENT)
+			goto next;
+		oserror("Failed to stat directory");
+	}
+
+	if (!S_ISDIR(st.st_mode) &&
+	    (!S_ISREG(st.st_mode) ||
+	     dirent.d_name[0] == 'I' ||
+	     dirent.d_name[0] == 'J' ||
+	     dirent.d_name[0] == '@' ||
+	     dirent.d_name[0] == '+'))
+		goto found_unexpected_object;
+
+	/* create a representation for this object */
+	child = create_object(curr, dirent.d_name, &st);
+	if (!child && errno == ENOENT)
+		goto next;
+
+	curr->empty = 0;
+
+	if (!child)
+		oserror("Unable to create object");
+
+	/* we consider culling objects at the transition from index object to
+	 * non-index object */
+	switch (child->type) {
+	case OBJTYPE_DATA:
+	case OBJTYPE_SPECIAL:
+		if (!child->new) {
+			/* the child appears to have been retained in the
+			 * culling table already, so we see if it should be
+			 * removed therefrom
+			 */
+			debug(2, "- old child");
+
+			if (st.st_atime <= child->atime) {
+				/* file on disk hasn't been touched */
+				put_object(child);
+				goto next;
+			}
+
+			for (loop = 0; loop <= oldest_ready; loop++)
+				if (cullready[loop] == child)
+					break;
+
+			if (loop == oldest_ready) {
+				/* child was oldest object */
+				cullready[oldest_ready] = (void *)(0x6b000000 | __LINE__);
+				oldest_ready--;
+				put_object(child);
+				goto removed;
+			}
+			else if (loop < oldest_ready) {
+				/* child was somewhere in between */
+				memmove(&cullready[loop],
+					&cullready[loop + 1],
+					(oldest_ready - loop) * sizeof(cullready[0]));
+				cullready[oldest_ready] = (void *)(0x6b000000 | __LINE__);
+				oldest_ready--;
+				put_object(child);
+				goto removed;
+			}
+
+			for (loop = 0; loop <= oldest_build; loop++)
+				if (cullbuild[loop] == child)
+					break;
+
+			if (loop == oldest_build) {
+				/* child was oldest object */
+				cullbuild[oldest_build] = (void *)(0x6b000000 | __LINE__);
+				oldest_build--;
+				put_object(child);
+			}
+			else if (loop < oldest_build) {
+				/* child was somewhere in between */
+				memmove(&cullbuild[loop],
+					&cullbuild[loop + 1],
+					(oldest_build - loop) * sizeof(cullbuild[0]));
+				cullbuild[oldest_build] = (void *)(0x6b000000 | __LINE__);
+				oldest_build--;
+				put_object(child);
+			}
+
+		removed:
+			;
+		}
+
+		/* add objects that aren't in use to the cull table */
+		if (!is_object_in_use(dirent.d_name)) {
+			debug(2, "- insert");
+			child->new = 0;
+			insert_into_cull_table(child);
+		}
+		put_object(child);
+		goto next;
+
+		/* investigate all index and index-intermediate directories */
+	case OBJTYPE_INDEX:
+	case OBJTYPE_INTERMEDIATE:
+		debug(2, "- descend");
+
+		child->new = 0;
+		scan = child;
+
+		debug(2, "<-- build_cull_table({%s})", curr->name);
+		return;
+
+	default:
+		error("Unexpected type");
+	}
+
+	/* we've finished reading a directory - see if we can cull it */
+dir_read_complete:
+	debug(2, "dir_read_complete: u=%d e=%d %s",
+	      curr->usage, curr->empty, curr->name);
+
+	if (curr->dir) {
+		if (curr != &root) {
+			closedir(curr->dir);
+			curr->dir = NULL;
+			nopendir--;
+		}
+		else {
+			rewinddir(curr->dir);
+		}
+	}
+
+	if (curr->usage == 1 && curr->empty) {
+		/* attempt to cull unpinned empty intermediate and index
+		 * objects */
+		if (fchdir(dirfd(curr->parent->dir)) < 0)
+			oserror("Failed to change current directory");
+
+		switch (curr->type) {
+		case OBJTYPE_INDEX:
+			cull_file(curr->name);
+			break;
+
+		case OBJTYPE_INTERMEDIATE:
+			unlinkat(dirfd(curr->parent->dir), curr->name,
+				 AT_REMOVEDIR);
+			break;
+
+		default:
+			break;
+		}
+	}
+
+	scan = curr->parent;
+	if (!scan) {
+		debug(1, "Scan complete");
+		decant_cull_table();
+	}
+
+	debug(2, "<-- build_cull_table({%s})", curr->name);
+	put_object(curr);
+	return;
+
+	/* delete unexpected objects that we've found */
+found_unexpected_object:
+	debug(2, "found_unexpected_object");
+
+	destroy_unexpected_object(curr, &dirent);
+	goto next;
+}
+
+/*****************************************************************************/
+/*
+ * decant cull entries from the build table to the ready table and enable them
+ */
+static void decant_cull_table(void)
+{
+	int loop, space, avail, copy, leave, n;
+
+	if (scan)
+		error("Can't decant cull table whilst scanning");
+
+	/* if nothing there, scan again in a short while */
+	if (oldest_build < 0) {
+		signal(SIGALRM, sigalrm);
+		alarm(30);
+		return;
+	}
+
+	/* mark the new entries cullable */
+	for (loop = 0; loop <= oldest_build; loop++) {
+		if (!cullbuild[loop]->cullable) {
+			cullbuild[loop]->cullable = 1;
+			ncullable++;
+		}
+	}
+
+	/* if the ready table is empty, copy the whole lot across */
+	if (oldest_ready == -1) {
+		copy = oldest_build + 1;
+
+		debug(1, "Decant (all %d)", copy);
+
+		n = copy * sizeof(cullready[0]);
+		memcpy(cullready, cullbuild, n);
+		memset(cullbuild, 0x6e, n);
+		oldest_ready = oldest_build;
+		oldest_build = -1;
+		goto check;
+	}
+
+	/* decant some of the build table if there's space */
+	space = cfg.culltable_size - (oldest_ready + 1);
+	if (space <= 0) {
+		if (space < 0)
+			error("Less than zero space in ready table");
+		goto check;
+	}
+
+	/* work out how much of the build table we can copy */
+	copy = avail = oldest_build + 1;
+	if (copy > space)
+		copy = space;
+	leave = avail - copy;
+
+	debug(1, "Decant (%d/%d to %d)", copy, avail, space);
+
+	/* make a hole in the ready table transfer "copy" elements from the end
+	 * of cullbuild (oldest) to the beginning of cullready (youngest)
+	 */
+	n = oldest_ready + 1;
+	memmove(&cullready[copy], &cullready[0], n * sizeof(cullready[0]));
+	oldest_ready += copy;
+
+	memcpy(&cullready[0], &cullbuild[leave], copy * sizeof(cullready[0]));
+	memset(&cullbuild[leave], 0x6b, copy * sizeof(cullbuild[0]));
+	oldest_build = leave - 1;
+
+	if (copy + leave > cfg.culltable_size)
+		error("Scan table exceeded (%d+%d)", copy, leave);
+
+check:
+	for (loop = 0; loop < oldest_ready; loop++)
+		if (((long)cullready[loop] & 0xf0000000) == 0x60000000)
+			abort();
+}
+
+/*****************************************************************************/
+/*
+ * get the directory handle for the given directory
+ */
+static int get_dir_fd(struct object *dir)
+{
+	int parentfd, fd;
+
+	debug(1, "get_dir_fd(%s)", dir->name);
+
+	if (dir->dir) {
+		fd = dup(dirfd(dir->dir));
+		if (fd < 0)
+			oserror("Failed to dup fd");
+		debug(1, "cache fd to %d", fd);
+		return fd;
+	}
+
+	parentfd = get_dir_fd(dir->parent);
+
+	fd = openat(parentfd, dir->name, O_DIRECTORY);
+	if (fd < 0 && errno != ENOENT)
+		oserror("Failed to open directory");
+
+	/* return parent fd or -1 if ENOENT */
+	debug(1, "<%d>/%s to %d", parentfd, dir->name, fd);
+	close(parentfd);
+	return fd;
+}
+
+/*****************************************************************************/
+/*
+ * cull an object
+ */
+static void cull_object(struct object *object)
+{
+	struct stat64 st;
+	int dirfd;
+
+	debug(1, "CULL %s", object->name);
+
+	dirfd = get_dir_fd(object->parent);
+	if (dirfd >= 0) {
+		if (fstatat64(dirfd, object->name, &st, 0) < 0) {
+			if (errno != ENOENT)
+				oserror("Failed to re-stat object");
+
+			close(dirfd);
+			goto object_already_gone;
+		}
+
+		if (fchdir(dirfd) < 0)
+			oserror("Failed to change current directory");
+		if (object->atime >= st.st_atime)
+			cull_file(object->name);
+
+		close(dirfd);
+	}
+
+object_already_gone:
+	put_object(object);
+}
+
+/*****************************************************************************/
+/*
+ * consider starting a cull
+ */
+static void cull_objects(void)
+{
+	if (ncullable <= 0)
+		error("Cullable object count is inconsistent");
+
+	if (cullready[oldest_ready]->cullable) {
+		cull_object(cullready[oldest_ready]);
+		cullready[oldest_ready] = (void *)(0x6b000000 | __LINE__);
+		oldest_ready--;
+	}
+
+	/* must start refilling the cull table */
+	if (!scan && oldest_build <= cfg.culltable_size / 2 + 2) {
+		decant_cull_table();
+
+		debug(1, "Refilling cull table");
+		root.usage++;
+		scan = &root;
+	}
+}

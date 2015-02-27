@@ -9,7 +9,7 @@
  * The kernel communications channel is assigned to a particular fd.
  */
 extern int cachefd, graveyardfd;
-extern int stop;
+extern bool jumpstart_scan, stop, reap;
 
 /*
  * Daemon configuration
@@ -34,6 +34,7 @@ struct config {
 	char		*proc_file;	/* Proc file that might be used instead of dev_file */
 	char		*pid_file;	/* Path of file to write pid into */
 	char		*cache_root;	/* Root dir of cache */
+	char		*graveyard_path; /* Path of graveyard directory */
 	struct command	*commands;	/* Commands to send to the kernel */
 	unsigned long	page_size;	/* Size of page */
 	unsigned long	open_max;	/* Maximum number of open files */
@@ -41,8 +42,30 @@ struct config {
 
 extern struct config cfg;
 
+/*
+ * Kernel state
+ */
+struct kernel_state {
+	unsigned long long brun, bcull, bstop, frun, fcull, fstop;
+	bool cull;
+	unsigned format;
+};
+
+extern struct kernel_state kernel;
+
+/* cachefilesd.c */
+extern void sigio(int sig);
+extern void sigalrm(int sig);
+extern void read_cache_state(void);
+extern void open_graveyard(void);
+extern void reap_graveyard(void);
+
+/* config.c */
 extern void parse_arguments(int argc, char *argv[]);
 extern void parse_config_file(void);
+
+/* format_1.c */
+extern void format_1_cachefilesd(void) __attribute__((noreturn));
 
 /*
  * Branch prediction.

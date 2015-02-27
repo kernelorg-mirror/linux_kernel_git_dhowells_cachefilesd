@@ -33,13 +33,13 @@ PIE="-fPIE"
 PIE="-fpie"
 %endif
 export PIE
-CFLAGS="`echo $RPM_OPT_FLAGS $ARCH_OPT_FLAGS $PIE`"
+CFLAGS="`echo $RPM_OPT_FLAGS $ARCH_OPT_FLAGS $PIE -D_GNU_SOURCE`"
 
 make all \
 	ETCDIR=%{_sysconfdir} \
 	SBINDIR=%{_sbindir} \
 	MANDIR=%{_mandir} \
-	CFLAGS="-Wall $RPM_OPT_FLAGS -Werror"
+	CFLAGS="$CFLAGS"
 
 %install
 rm -rf %{buildroot}
@@ -52,7 +52,7 @@ make DESTDIR=%{buildroot} install \
 	ETCDIR=%{_sysconfdir} \
 	SBINDIR=%{_sbindir} \
 	MANDIR=%{_mandir} \
-	CFLAGS="-Wall $RPM_OPT_FLAGS -Werror"
+	CFLAGS="$CFLAGS"
 
 install -m 644 cachefilesd.conf %{buildroot}%{_sysconfdir}
 install -m 644 cachefilesd.service %{buildroot}%{_unitdir}/cachefilesd.service

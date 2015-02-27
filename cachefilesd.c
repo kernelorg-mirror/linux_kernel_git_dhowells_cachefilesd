@@ -29,7 +29,6 @@
 
 #define CACHEFILESD_VERSION "0.10.2"
 
-#define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

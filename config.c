@@ -23,6 +23,7 @@
 struct config cfg = {
 	.culltable_shift = 12,
 	.culltable_size	= (1 << 12),
+	.thrash_limit	= 5,
 	.config_file	= "/etc/cachefilesd.conf",
 	.dev_file	= "/dev/cachefiles",
 	.proc_file	= "/proc/fs/cachefiles",

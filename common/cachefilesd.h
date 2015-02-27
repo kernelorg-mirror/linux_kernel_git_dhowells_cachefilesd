@@ -43,6 +43,7 @@ struct command {
 
 struct config {
 	int		debug_level;	/* Debugging level for debug() macro */
+	int		thrash_limit;	/* Max number of retries when we fail to cull anything */
 	bool		no_sys_log;	/* Don't log to syslog if true */
 	bool		no_daemonise;	/* Don't daemonise if true */
 	bool		dont_cull;	/* Don't ever cull if true */
@@ -88,6 +89,9 @@ extern void parse_config_file(void);
 
 /* format_1.c */
 extern struct cache_variant format_1_cache;
+
+/* format_2.c */
+extern struct cache_variant format_2_cache;
 
 /*
  * Branch prediction.

@@ -142,6 +142,9 @@ int main(int argc, char *argv[])
 	case 1:
 		variant = &format_1_cache;
 		break;
+	case 2:
+		variant = &format_2_cache;
+		break;
 	default:
 		error("Unsupported cache format %d reported by kernel\n", kernel.format);
 	}

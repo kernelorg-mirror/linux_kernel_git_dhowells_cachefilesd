@@ -15,6 +15,7 @@ Requires(post): systemd-units
 Requires(preun): systemd-units
 Requires(postun): systemd-units
 Requires: selinux-policy-base >= 3.7.19-5
+BuildRequires: libattr-devel
 
 %description
 The cachefilesd daemon manages the caching files and directory that are that

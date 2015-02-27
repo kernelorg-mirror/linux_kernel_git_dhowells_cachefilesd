@@ -30,6 +30,8 @@ struct config {
 
 extern struct config cfg;
 
+extern void parse_arguments(int argc, char *argv[]);
+
 /*
  * Branch prediction.
  */

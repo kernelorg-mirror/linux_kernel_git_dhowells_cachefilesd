@@ -35,7 +35,6 @@
 #include <fcntl.h>
 #include <ctype.h>
 #include <errno.h>
-#include <getopt.h>
 #include <dirent.h>
 #include <time.h>
 #include <poll.h>
@@ -44,7 +43,6 @@
 #include <sys/vfs.h>
 #include <sys/stat.h>
 
-#include "version.h"
 #include "common/cachefilesd.h"
 #include "common/debug.h"
 
@@ -104,34 +102,6 @@ int stop;
 static int reap, cull, nocull;
 int graveyardfd;
 static unsigned long long brun, bcull, bstop, frun, fcull, fstop;
-
-static __attribute__((noreturn))
-void version(void)
-{
-	printf("cachefilesd version " CACHEFILESD_VERSION "\n");
-	exit(0);
-}
-
-static __attribute__((noreturn))
-void help(void)
-{
-	fprintf(stderr,
-		"Format:\n"
-		"  /sbin/cachefilesd [-d]* [-s] [-n] [-p <pidfile>] [-f <configfile>]\n"
-		"  /sbin/cachefilesd -v\n"
-		"\n"
-		"Options:\n"
-		"  -d\tIncrease debugging level (cumulative)\n"
-		"  -n\tDon't daemonise the process\n"
-		"  -s\tMessage output to stderr instead of syslog\n"
-		"  -p <pidfile>\tWrite the PID into the file\n"
-		"  -f <configfile>\n"
-		"  -v\tPrint version and exit\n"
-		"\tRead the specified configuration file instead of"
-		" /etc/cachefiles.conf\n");
-
-	exit(2);
-}
 
 static void open_cache(void);
 static void cachefilesd(void) __attribute__((noreturn));
@@ -206,53 +176,9 @@ int main(int argc, char *argv[])
 	size_t m;
 	FILE *config;
 	char *line, *cp;
-	int _cachefd, nullfd, opt, loop;
+	int _cachefd, nullfd, loop;
 
-	/* handle help request */
-	if (argc == 2 && strcmp(argv[1], "--help") == 0)
-		help();
-
-	if (argc == 2 && strcmp(argv[1], "--version") == 0)
-		version();
-
-	/* parse the arguments */
-	while (opt = getopt(argc, argv, "dsnf:p:v"),
-	       opt != EOF
-	       ) {
-		switch (opt) {
-		case 'd':
-			/* turn on debugging */
-			cfg.debug_level++;
-			break;
-
-		case 's':
-			/* disable syslog writing */
-			cfg.no_sys_log = true;
-			break;
-
-		case 'n':
-			/* don't daemonise */
-			cfg.no_daemonise = true;
-			break;
-
-		case 'f':
-			/* use a specific config file */
-			cfg.config_file = optarg;
-			break;
-
-		case 'p':
-			/* use a specific PID file */
-			cfg.pid_file = optarg;
-			break;
-
-		case 'v':
-			/* print the version and exit */
-			version();
-
-		default:
-			opterror("Unknown commandline option '%c'", optopt);
-		}
-	}
+	parse_arguments(argc, argv);
 
 	/* read various parameters */
 	cfg.page_size = sysconf(_SC_PAGESIZE);

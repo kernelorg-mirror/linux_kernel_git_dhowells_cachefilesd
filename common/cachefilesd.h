@@ -26,6 +26,7 @@ struct config {
 	bool		no_sys_log;	/* Don't log to syslog if true */
 	bool		no_daemonise;	/* Don't daemonise if true */
 	bool		dont_cull;	/* Don't ever cull if true */
+	bool		scan_only;	/* Only perform offline scan; don't talk to kernel */
 	unsigned	culltable_shift; /* log2(culltable_size) */
 	unsigned	culltable_size;	/* Number of entries in cull table */
 	char		*config_file;	/* Configuration file path */

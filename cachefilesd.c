@@ -208,6 +208,16 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	/* If we're only doing a scan, we don't keep the connection to the
+	 * kernel module open.  We needed it to find out what version of cache
+	 * the kernel is going to do, but we if we aren't going to actually
+	 * bind the cache, there's no point in keeping it further.
+	 */
+	if (cfg.scan_only) {
+		close(cachefd);
+		cachefd = -1;
+	}
+
 	/* open /dev/null */
 	nullfd = open("/dev/null", O_RDWR);
 	if (nullfd < 0)
@@ -244,10 +254,12 @@ int main(int argc, char *argv[])
 		struct command *cmd = cfg.commands;
 		unsigned lineno = cmd->line;
 
-		if (write(cachefd, cmd->data, cmd->len) < 0) {
-			if (errno == -ENOMEM || errno == -EIO)
-				oserror("CacheFiles");
-			cfgerror("CacheFiles gave config error: %m");
+		if (!cfg.scan_only) {
+			if (write(cachefd, cmd->data, cmd->len) < 0) {
+				if (errno == -ENOMEM || errno == -EIO)
+					oserror("CacheFiles");
+				cfgerror("CacheFiles gave config error: %m");
+			}
 		}
 		cfg.commands = cmd->next;
 		free(cmd);

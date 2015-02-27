@@ -11,13 +11,18 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <getopt.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #include "version.h"
 #include "common/cachefilesd.h"
 #include "common/debug.h"
 
 struct config cfg = {
+	.culltable_shift = 12,
+	.culltable_size	= (1 << 12),
 	.config_file	= "/etc/cachefilesd.conf",
 	.dev_file	= "/dev/cachefiles",
 	.proc_file	= "/proc/fs/cachefiles",
@@ -104,4 +109,122 @@ void parse_arguments(int argc, char *argv[])
 			opterror("Unknown commandline option '%c'", optopt);
 		}
 	}
+}
+
+/*
+ * Parse the configuration file.
+ */
+void parse_config_file(void)
+{
+	struct command *cmd, **ppcmd;
+	struct stat st;
+	unsigned lineno;
+	ssize_t n;
+	size_t m, len;
+	FILE *f;
+	char *line, *cp;
+
+	/* open the config file */
+	f = fopen(cfg.config_file, "r");
+	if (!f)
+		oserror("Unable to open %s", cfg.config_file);
+
+	/* read the configuration */
+	ppcmd = &cfg.commands;
+	m = 0;
+	line = NULL;
+	lineno = 0;
+	while (n = getline(&line, &m, f),
+	       n != EOF
+	       ) {
+		lineno++;
+
+		if (n >= cfg.page_size)
+			cfgerror("Line too long");
+
+		if (memchr(line, 0, n) != 0)
+			cfgerror("Line contains a NUL character");
+
+		/* eat blank lines, leading white space and trailing NL */
+		cp = strchr(line, '\n');
+		if (!cp)
+			cfgerror("Unterminated line");
+
+		if (cp == line)
+			continue;
+		*cp = '\0';
+
+		for (cp = line; isspace(*cp); cp++) {;}
+
+		if (!*cp)
+			continue;
+
+		/* eat full line comments */
+		if (*cp == '#')
+			continue;
+
+		/*  allow culling to be disabled */
+		if (memcmp(cp, "nocull", 6) == 0 &&
+		    (!cp[6] || isspace(cp[6])))
+			cfg.dont_cull = true;
+
+		/* note the cull table size command */
+		if (memcmp(cp, "culltable", 9) == 0 && isspace(cp[9])) {
+			unsigned long cts;
+			char *sp;
+
+			for (sp = cp + 10; isspace(*sp); sp++) {;}
+
+			cts = strtoul(sp, &sp, 10);
+			if (*sp)
+				cfgerror("Invalid cull table size number");
+			if (cts < 12 || cts > 20)
+				cfgerror("Log2 of cull table size must be 12 <= N <= 20");
+			cfg.culltable_shift = cts;
+			cfg.culltable_size = 1 << cts;
+			continue;
+		}
+
+		/* note the dir command */
+		if (memcmp(cp, "dir", 3) == 0 && isspace(cp[3])) {
+			char *sp;
+
+			for (sp = cp + 4; isspace(*sp); sp++) {;}
+
+			if (strlen(sp) > PATH_MAX - 10)
+				cfgerror("Cache pathname is too long");
+
+			if (stat(sp, &st) < 0)
+				oserror("Can't confirm cache location");
+
+			cfg.cache_root = strdup(sp);
+			if (!cfg.cache_root)
+				oserror("Can't copy cache name");
+		}
+
+		/* object to the bind command */
+		if (memcmp(cp, "bind", 4) == 0 &&
+		    (!cp[4] || isspace(cp[4])))
+			cfgerror("'bind' command not permitted");
+
+		/* Store up the commands to send to the kernel module */
+		len = strlen(line);
+		cmd = malloc(sizeof(*cmd) + len);
+		if (!cmd)
+			oserror("CacheFiles");
+		*ppcmd = cmd;
+		ppcmd = &cmd->next;
+		cmd->next = NULL;
+		cmd->len = len;
+		cmd->line = lineno;
+		memcpy(cmd->data, line, len);
+	}
+
+	free(line);
+
+	if (!feof(f))
+		oserror("Unable to read %s", cfg.config_file);
+
+	if (fclose(f) == EOF)
+		oserror("Unable to close %s", cfg.config_file);
 }

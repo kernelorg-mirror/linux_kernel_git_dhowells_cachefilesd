@@ -87,7 +87,6 @@ static int jumpstart_scan = 0;
  * - we have two tables: one we're building and one that's full of ready to be
  *   culled objects
  */
-static unsigned culltable_size = 4096;
 static struct object **cullbuild;
 static struct object **cullready;
 
@@ -96,10 +95,10 @@ static int oldest_ready = -1;
 static int ncullable = 0;
 
 
-static char *cacheroot, *graveyardpath;
+static char *graveyardpath;
 
 int stop;
-static int reap, cull, nocull;
+static int reap, cull;
 int graveyardfd;
 static unsigned long long brun, bcull, bstop, frun, fcull, fstop;
 
@@ -170,12 +169,6 @@ static void write_pidfile(void)
  */
 int main(int argc, char *argv[])
 {
-	struct stat st;
-	unsigned lineno;
-	ssize_t n;
-	size_t m;
-	FILE *config;
-	char *line, *cp;
 	int _cachefd, nullfd, loop;
 
 	parse_arguments(argc, argv);
@@ -188,6 +181,8 @@ int main(int argc, char *argv[])
 	cfg.open_max = sysconf(_SC_OPEN_MAX);
 	if (cfg.open_max < 0)
 		oserror("Unable to get max open files");
+
+	parse_config_file();
 
 	/* become owned by root */
 	if (setresuid(0, 0, 0) < 0)
@@ -225,112 +220,13 @@ int main(int argc, char *argv[])
 	if (nullfd < 0)
 		oserror("Unable to open /dev/null");
 
-	/* open the config file */
-	config = fopen(cfg.config_file, "r");
-	if (!config)
-		oserror("Unable to open %s", cfg.config_file);
-
-	/* read the configuration */
-	m = 0;
-	line = NULL;
-	lineno = 0;
-	while (n = getline(&line, &m, config),
-	       n != EOF
-	       ) {
-		lineno++;
-
-		if (n >= cfg.page_size)
-			cfgerror("Line too long");
-
-		if (memchr(line, 0, n) != 0)
-			cfgerror("Line contains a NUL character");
-
-		/* eat blank lines, leading white space and trailing NL */
-		cp = strchr(line, '\n');
-		if (!cp)
-			cfgerror("Unterminated line");
-
-		if (cp == line)
-			continue;
-		*cp = '\0';
-
-		for (cp = line; isspace(*cp); cp++) {;}
-
-		if (!*cp)
-			continue;
-
-		/* eat full line comments */
-		if (*cp == '#')
-			continue;
-
-		/*  allow culling to be disabled */
-		if (memcmp(cp, "nocull", 6) == 0 &&
-		    (!cp[6] || isspace(cp[6]))) {
-			nocull = 1;
-		}
-
-		/* note the cull table size command */
-		if (memcmp(cp, "culltable", 9) == 0 && isspace(cp[9])) {
-			unsigned long cts;
-			char *sp;
-
-			for (sp = cp + 10; isspace(*sp); sp++) {;}
-
-			cts = strtoul(sp, &sp, 10);
-			if (*sp)
-				cfgerror("Invalid cull table size number");
-			if (cts < 12 || cts > 20)
-				cfgerror("Log2 of cull table size must be 12 <= N <= 20");
-			culltable_size = 1 << cts;
-			continue;
-		}
-
-		/* note the dir command */
-		if (memcmp(cp, "dir", 3) == 0 && isspace(cp[3])) {
-			char *sp;
-
-			for (sp = cp + 4; isspace(*sp); sp++) {;}
-
-			if (strlen(sp) > PATH_MAX - 10)
-				cfgerror("Cache pathname is too long");
-
-			if (stat(sp, &st) < 0)
-				oserror("Can't confirm cache location");
-
-			cacheroot = strdup(sp);
-			if (!cacheroot)
-				oserror("Can't copy cache name");
-		}
-
-		/* object to the bind command */
-		if (memcmp(cp, "bind", 4) == 0 &&
-		    (!cp[4] || isspace(cp[4])))
-			cfgerror("'bind' command not permitted");
-
-		/* pass the config options over to the kernel module */
-		if (write(cachefd, line, strlen(line)) < 0) {
-			if (errno == -ENOMEM || errno == -EIO)
-				oserror("CacheFiles");
-			cfgerror("CacheFiles gave config error: %m");
-		}
-	}
-
-	if (line)
-		free(line);
-
-	if (!feof(config))
-		oserror("Unable to read %s", cfg.config_file);
-
-	if (fclose(config) == EOF)
-		oserror("Unable to close %s", cfg.config_file);
-
 	/* allocate the cull tables */
-	if (!nocull) {
-		cullbuild = calloc(culltable_size, sizeof(cullbuild[0]));
+	if (!cfg.dont_cull) {
+		cullbuild = calloc(cfg.culltable_size, sizeof(cullbuild[0]));
 		if (!cullbuild)
 			oserror("calloc");
 
-		cullready = calloc(culltable_size, sizeof(cullready[0]));
+		cullready = calloc(cfg.culltable_size, sizeof(cullready[0]));
 		if (!cullready)
 			oserror("calloc");
 	}
@@ -347,6 +243,22 @@ int main(int argc, char *argv[])
 	/* set up a connection to syslog whilst we still can (the bind command
 	 * will give us our own namespace with no /dev/log */
 	open_syslog();
+
+	/* pass the config options over to the kernel module */
+	info("Configuring cache");
+	while (cfg.commands) {
+		struct command *cmd = cfg.commands;
+		unsigned lineno = cmd->line;
+
+		if (write(cachefd, cmd->data, cmd->len) < 0) {
+			if (errno == -ENOMEM || errno == -EIO)
+				oserror("CacheFiles");
+			cfgerror("CacheFiles gave config error: %m");
+		}
+		cfg.commands = cmd->next;
+		free(cmd);
+	}
+
 	info("About to bind cache");
 
 	/* now issue the bind command */
@@ -396,7 +308,7 @@ static void open_cache(void)
 	char buffer[PATH_MAX + 1];
 
 	/* open the cache directory so we can scan it */
-	snprintf(buffer, PATH_MAX, "%s/cache", cacheroot);
+	snprintf(buffer, PATH_MAX, "%s/cache", cfg.cache_root);
 
 	root.dir = opendir(buffer);
 	if (!root.dir)
@@ -404,7 +316,7 @@ static void open_cache(void)
 	nopendir++;
 
 	/* open the graveyard so we can set a notification on it */
-	if (asprintf(&graveyardpath, "%s/graveyard", cacheroot) < 0)
+	if (asprintf(&graveyardpath, "%s/graveyard", cfg.cache_root) < 0)
 		oserror("Unable to copy graveyard name");
 
 	graveyardfd = open(graveyardpath, O_DIRECTORY);
@@ -476,7 +388,7 @@ static void cachefilesd(void)
 			read_cache_state();
 		}
 
-		if (nocull) {
+		if (cfg.dont_cull) {
 			cull = 0;
 		} else {
 			if (jumpstart_scan) {
@@ -851,7 +763,7 @@ static void insert_into_cull_table(struct object *object)
 	}
 
 	/* insert somewhere if table is not full */
-	if (oldest_build < culltable_size - 1) {
+	if (oldest_build < cfg.culltable_size - 1) {
 		object->usage++;
 		oldest_build++;
 
@@ -904,7 +816,7 @@ static void insert_into_cull_table(struct object *object)
 	}
 
 	/* if table is full then insert only if older than newest */
-	if (oldest_build > culltable_size - 1)
+	if (oldest_build > cfg.culltable_size - 1)
 		error("Cull table overfull");
 
 	if (object->atime >= cullbuild[0]->atime)
@@ -922,12 +834,12 @@ static void insert_into_cull_table(struct object *object)
 	}
 
 	/* shift everything up one if older than oldest */
-	if (object->atime <= cullbuild[culltable_size - 1]->atime) {
+	if (object->atime <= cullbuild[cfg.culltable_size - 1]->atime) {
 		memmove(&cullbuild[0],
 			&cullbuild[1],
-			(culltable_size - 1) * sizeof(cullbuild[0]));
+			(cfg.culltable_size - 1) * sizeof(cullbuild[0]));
 
-		cullbuild[culltable_size - 1] = object;
+		cullbuild[cfg.culltable_size - 1] = object;
 		return;
 	}
 
@@ -938,7 +850,7 @@ static void insert_into_cull_table(struct object *object)
 	cullbuild[0] = cullbuild[1];
 
 	y = 2;
-	o = culltable_size - 1;
+	o = cfg.culltable_size - 1;
 
 	do {
 		m = (y + o) / 2;
@@ -1238,7 +1150,7 @@ static void decant_cull_table(void)
 	}
 
 	/* decant some of the build table if there's space */
-	space = culltable_size - (oldest_ready + 1);
+	space = cfg.culltable_size - (oldest_ready + 1);
 	if (space <= 0) {
 		if (space < 0)
 			error("Less than zero space in ready table");
@@ -1264,7 +1176,7 @@ static void decant_cull_table(void)
 	memset(&cullbuild[leave], 0x6b, copy * sizeof(cullbuild[0]));
 	oldest_build = leave - 1;
 
-	if (copy + leave > culltable_size)
+	if (copy + leave > cfg.culltable_size)
 		error("Scan table exceeded (%d+%d)", copy, leave);
 
 check:
@@ -1352,7 +1264,7 @@ static void cull_objects(void)
 	}
 
 	/* must start refilling the cull table */
-	if (!scan && oldest_build <= culltable_size / 2 + 2) {
+	if (!scan && oldest_build <= cfg.culltable_size / 2 + 2) {
 		decant_cull_table();
 
 		debug(1, "Refilling cull table");

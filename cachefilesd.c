@@ -31,7 +31,6 @@
 
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <signal.h>
 #include <syslog.h>
@@ -48,6 +47,8 @@
 #include <sys/time.h>
 #include <sys/vfs.h>
 #include <sys/stat.h>
+
+#include "common/cachefilesd.h"
 
 typedef enum objtype {
 	OBJTYPE_INDEX,
@@ -106,11 +107,10 @@ static const char *pidfile = "/var/run/cachefilesd.pid";
 static char *cacheroot, *graveyardpath;
 
 static int xdebug, xnolog, xopenedlog;
-static int stop, reap, cull, nocull; //, statecheck;
-static int graveyardfd;
+int stop;
+static int reap, cull, nocull;
+int graveyardfd;
 static unsigned long long brun, bcull, bstop, frun, fcull, fstop;
-
-#define cachefd 3
 
 static __attribute__((noreturn))
 void version(void)

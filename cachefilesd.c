@@ -27,8 +27,6 @@
  * NUL characters are cause for error
  */
 
-#define CACHEFILESD_VERSION "0.10.2"
-
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,6 +44,7 @@
 #include <sys/vfs.h>
 #include <sys/stat.h>
 
+#include "version.h"
 #include "common/cachefilesd.h"
 #include "common/debug.h"
 

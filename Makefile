@@ -56,6 +56,11 @@ cachefilesd: Makefile $(OBJS)
 
 include $(wildcard *.d common/*.d)
 
+$(OBJS): version.h
+version.h: redhat/cachefilesd.spec
+	@echo "Create version"
+	@echo '#define CACHEFILESD_VERSION "$(VERSION)"' >version.h
+
 ###############################################################################
 #
 # Install everything
@@ -76,7 +81,7 @@ install: all
 #
 ###############################################################################
 clean:
-	$(RM) cachefilesd
+	$(RM) cachefilesd version.h
 	$(RM) $(OBJS) $(BINS) *~ *.d common/*.d
 	$(RM) debugfiles.list debugsources.list
 

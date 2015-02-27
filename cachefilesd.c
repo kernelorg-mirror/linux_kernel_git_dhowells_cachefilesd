@@ -39,7 +39,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
-#include <syslog.h>
 #include <dirent.h>
 #include <time.h>
 #include <poll.h>
@@ -100,13 +99,9 @@ static int oldest_ready = -1;
 static int ncullable = 0;
 
 
-static const char *configfile = "/etc/cachefilesd.conf";
-static const char *devfile = "/dev/cachefiles";
-static const char *procfile = "/proc/fs/cachefiles";
-static const char *pidfile = "/var/run/cachefilesd.pid";
 static char *cacheroot, *graveyardpath;
 
-static int xdebug, xnolog, xopenedlog;
+static int xopenedlog;
 int stop;
 static int reap, cull, nocull;
 int graveyardfd;
@@ -145,12 +140,11 @@ void __error(int excode, const char *fmt, ...)
 {
 	va_list va;
 
-	if (xnolog) {
+	if (cfg.no_sys_log) {
 		va_start(va, fmt);
 		vfprintf(stderr, fmt, va);
 		va_end(va);
-	}
-	else {
+	} else {
 		if (!xopenedlog) {
 			openlog("cachefilesd", LOG_PID, LOG_DAEMON);
 			xopenedlog = 1;
@@ -168,7 +162,7 @@ void __error(int excode, const char *fmt, ...)
 
 #define error(FMT,...)		__error(3, "Internal error: "FMT"\n" ,##__VA_ARGS__)
 #define oserror(FMT,...)	__error(1, FMT": errno %d (%m)\n" ,##__VA_ARGS__ ,errno)
-#define cfgerror(FMT,...)	__error(2, "%s:%d:"FMT"\n", configfile, lineno ,##__VA_ARGS__)
+#define cfgerror(FMT,...)	__error(2, "%s:%d:"FMT"\n", cfg.config_file, lineno ,##__VA_ARGS__)
 #define opterror(FMT,...)	__error(2, FMT"\n" ,##__VA_ARGS__)
 
 static __attribute__((format(printf, 3, 4)))
@@ -176,13 +170,12 @@ void __message(int dlevel, int level, const char *fmt, ...)
 {
 	va_list va;
 
-	if (dlevel <= xdebug) {
-		if (xnolog) {
+	if (dlevel <= cfg.debug_level) {
+		if (cfg.no_sys_log) {
 			va_start(va, fmt);
 			vfprintf(stderr, fmt, va);
 			va_end(va);
-		}
-		else if (!xnolog) {
+		} else {
 			if (!xopenedlog) {
 				openlog("cachefilesd", LOG_PID, LOG_DAEMON);
 				xopenedlog = 1;
@@ -253,13 +246,13 @@ static void write_pidfile(void)
 {
 	FILE *pf;
 
-	pf = fopen(pidfile, "w");
+	pf = fopen(cfg.pid_file, "w");
 	if (!pf)
-		oserror("Unable to open PID file: %s", pidfile);
+		oserror("Unable to open PID file: %s", cfg.pid_file);
 
 	if (fprintf(pf, "%d\n", getpid()) < 0 ||
 	    fclose(pf) == EOF)
-		oserror("Unable to write PID file: %s", pidfile);
+		oserror("Unable to write PID file: %s", cfg.pid_file);
 }
 
 /*****************************************************************************/
@@ -274,8 +267,7 @@ int main(int argc, char *argv[])
 	size_t m;
 	FILE *config;
 	char *line, *cp;
-	long page_size;
-	int _cachefd, nullfd, opt, loop, open_max, nodaemon = 0;
+	int _cachefd, nullfd, opt, loop;
 
 	/* handle help request */
 	if (argc == 2 && strcmp(argv[1], "--help") == 0)
@@ -291,27 +283,27 @@ int main(int argc, char *argv[])
 		switch (opt) {
 		case 'd':
 			/* turn on debugging */
-			xdebug++;
+			cfg.debug_level++;
 			break;
 
 		case 's':
 			/* disable syslog writing */
-			xnolog = 1;
+			cfg.no_sys_log = true;
 			break;
 
 		case 'n':
 			/* don't daemonise */
-			nodaemon = 1;
+			cfg.no_daemonise = true;
 			break;
 
 		case 'f':
 			/* use a specific config file */
-			configfile = optarg;
+			cfg.config_file = optarg;
 			break;
 
 		case 'p':
 			/* use a specific PID file */
-			pidfile = optarg;
+			cfg.pid_file = optarg;
 			break;
 
 		case 'v':
@@ -324,12 +316,12 @@ int main(int argc, char *argv[])
 	}
 
 	/* read various parameters */
-	page_size = sysconf(_SC_PAGESIZE);
-	if (page_size < 0)
+	cfg.page_size = sysconf(_SC_PAGESIZE);
+	if (cfg.page_size < 0)
 		oserror("Unable to get page size");
 
-	open_max = sysconf(_SC_OPEN_MAX);
-	if (open_max < 0)
+	cfg.open_max = sysconf(_SC_OPEN_MAX);
+	if (cfg.open_max < 0)
 		oserror("Unable to get max open files");
 
 	/* become owned by root */
@@ -343,16 +335,16 @@ int main(int argc, char *argv[])
 	sync();
 
 	/* open the devfile or the procfile on fd 3 */
-	_cachefd = open(devfile, O_RDWR);
+	_cachefd = open(cfg.dev_file, O_RDWR);
 	if (_cachefd < 0) {
 		if (errno != ENOENT)
-			oserror("Unable to open %s", devfile);
+			oserror("Unable to open %s", cfg.dev_file);
 
-		_cachefd = open(procfile, O_RDWR);
+		_cachefd = open(cfg.proc_file, O_RDWR);
 		if (_cachefd < 0) {
 			if (errno == ENOENT)
-				oserror("Unable to open %s", devfile);
-			oserror("Unable to open %s", procfile);
+				oserror("Unable to open %s", cfg.dev_file);
+			oserror("Unable to open %s", cfg.proc_file);
 		}
 	}
 
@@ -369,9 +361,9 @@ int main(int argc, char *argv[])
 		oserror("Unable to open /dev/null");
 
 	/* open the config file */
-	config = fopen(configfile, "r");
+	config = fopen(cfg.config_file, "r");
 	if (!config)
-		oserror("Unable to open %s", configfile);
+		oserror("Unable to open %s", cfg.config_file);
 
 	/* read the configuration */
 	m = 0;
@@ -382,7 +374,7 @@ int main(int argc, char *argv[])
 	       ) {
 		lineno++;
 
-		if (n >= page_size)
+		if (n >= cfg.page_size)
 			cfgerror("Line too long");
 
 		if (memchr(line, 0, n) != 0)
@@ -462,10 +454,10 @@ int main(int argc, char *argv[])
 		free(line);
 
 	if (!feof(config))
-		oserror("Unable to read %s", configfile);
+		oserror("Unable to read %s", cfg.config_file);
 
 	if (fclose(config) == EOF)
-		oserror("Unable to close %s", configfile);
+		oserror("Unable to close %s", cfg.config_file);
 
 	/* allocate the cull tables */
 	if (!nocull) {
@@ -484,7 +476,7 @@ int main(int argc, char *argv[])
 	if (nullfd != 1)
 		dup2(nullfd, 1);
 
-	for (loop = 4; loop < open_max; loop++)
+	for (loop = 4; loop < cfg.open_max; loop++)
 		close(loop);
 
 	/* set up a connection to syslog whilst we still can (the bind command
@@ -500,8 +492,8 @@ int main(int argc, char *argv[])
 	info("Bound cache");
 
 	/* we now have a live cache - daemonise the process */
-	if (!nodaemon) {
-		if (!xdebug)
+	if (!cfg.no_daemonise) {
+		if (!cfg.debug_level)
 			dup2(1, 2);
 
 		switch (fork()) {
@@ -509,7 +501,7 @@ int main(int argc, char *argv[])
 			oserror("fork");
 
 		case 0:
-			if (xdebug)
+			if (cfg.debug_level)
 				fprintf(stderr, "Daemon PID %d\n", getpid());
 
 			signal(SIGTTIN, SIG_IGN);

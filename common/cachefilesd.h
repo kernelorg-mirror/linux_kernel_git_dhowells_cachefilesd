@@ -14,6 +14,23 @@ extern int graveyardfd;
 extern int stop;
 
 /*
+ * Daemon configuration
+ */
+struct config {
+	int		debug_level;	/* Debugging level for debug() macro */
+	bool		no_sys_log;	/* Don't log to syslog if true */
+	bool		no_daemonise;	/* Don't daemonise if true */
+	char		*config_file;	/* Configuration file path */
+	char		*dev_file;	/* Device file to use to interface to the kernel */
+	char		*proc_file;	/* Proc file that might be used instead of dev_file */
+	char		*pid_file;	/* Path of file to write pid into */
+	unsigned long	page_size;	/* Size of page */
+	unsigned long	open_max;	/* Maximum number of open files */
+};
+
+extern struct config cfg;
+
+/*
  * Branch prediction.
  */
 #define likely(x)	__builtin_expect((x), 1)

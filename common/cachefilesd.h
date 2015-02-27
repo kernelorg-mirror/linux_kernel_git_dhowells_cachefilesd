@@ -8,9 +8,7 @@
 /*
  * The kernel communications channel is assigned to a particular fd.
  */
-#define cachefd 3
-
-extern int graveyardfd;
+extern int cachefd, graveyardfd;
 extern int stop;
 
 /*

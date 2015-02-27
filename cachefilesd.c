@@ -96,10 +96,10 @@ static int ncullable = 0;
 
 
 static char *graveyardpath;
+int cachefd, graveyardfd;
 
 int stop;
 static int reap, cull;
-int graveyardfd;
 static unsigned long long brun, bcull, bstop, frun, fcull, fstop;
 
 static void open_cache(void);
@@ -169,7 +169,7 @@ static void write_pidfile(void)
  */
 int main(int argc, char *argv[])
 {
-	int _cachefd, nullfd, loop;
+	int nullfd, loop;
 
 	parse_arguments(argc, argv);
 
@@ -195,24 +195,17 @@ int main(int argc, char *argv[])
 	sync();
 
 	/* open the devfile or the procfile on fd 3 */
-	_cachefd = open(cfg.dev_file, O_RDWR);
-	if (_cachefd < 0) {
+	cachefd = open(cfg.dev_file, O_RDWR);
+	if (cachefd < 0) {
 		if (errno != ENOENT)
 			oserror("Unable to open %s", cfg.dev_file);
 
-		_cachefd = open(cfg.proc_file, O_RDWR);
-		if (_cachefd < 0) {
+		cachefd = open(cfg.proc_file, O_RDWR);
+		if (cachefd < 0) {
 			if (errno == ENOENT)
 				oserror("Unable to open %s", cfg.dev_file);
 			oserror("Unable to open %s", cfg.proc_file);
 		}
-	}
-
-	if (_cachefd != cachefd) {
-		if (dup2(_cachefd, cachefd) < 0)
-			oserror("Unable to transfer cache fd to 3");
-		if (close(_cachefd) < 0)
-			oserror("Close of original cache fd failed");
 	}
 
 	/* open /dev/null */
@@ -237,8 +230,9 @@ int main(int argc, char *argv[])
 	if (nullfd != 1)
 		dup2(nullfd, 1);
 
-	for (loop = 4; loop < cfg.open_max; loop++)
-		close(loop);
+	for (loop = 3; loop < cfg.open_max; loop++)
+		if (loop != cachefd)
+			close(loop);
 
 	/* set up a connection to syslog whilst we still can (the bind command
 	 * will give us our own namespace with no /dev/log */

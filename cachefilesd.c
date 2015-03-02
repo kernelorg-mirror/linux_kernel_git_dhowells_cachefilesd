@@ -65,7 +65,7 @@ void sigio(int sig)
 
 /*****************************************************************************/
 /*
- * redo scan after a time since the last scan turned up no results
+ * signal to refresh the queue
  */
 void sigalrm(int sig)
 {
@@ -97,7 +97,7 @@ int main(int argc, char *argv[])
 {
 	struct cache_variant *variant = &format_1_cache;
 	struct cache_state *state;
-	int nullfd, loop;
+	int nullfd, loop, rc;
 
 	parse_arguments(argc, argv);
 
@@ -196,6 +196,51 @@ int main(int argc, char *argv[])
 
 	state = variant->init_cache(cfg.cache_root);
 
+	if (cfg.force_scan || cfg.scan_only) {
+		if (!state->light_fsck) {
+			info("No fsck available for variant");
+			if (cfg.scan_only)
+				exit(0);
+		} else {
+			/* Perform a quick scan. If problems are identified,
+			 * need_fsck will be set to true, and we can handle
+			 * this with a deep scan after we bind the cache.
+			 */
+			if ((rc = state->light_fsck(state))) {
+				debug(0, "Error during preliminary sanity check.");
+				return rc;
+			}
+
+			if (!state->need_fsck) {
+				info("No problems detected.");
+				if (cfg.force_scan)
+					info("If you wish to FORCE a thorough scan, re-run with -F.");
+			}
+
+			/* Don't clobber problems if they were already found */
+			if (!state->need_fsck)
+				state->need_fsck = cfg.force_scan;
+
+			/* We intend to scan-only, then jump ship. */
+			if (cfg.scan_only) {
+				if (state->need_fsck) {
+					/* needed for deleting files while detached from kernel. */
+					open_graveyard();
+
+					/* kick off the party; do not fork/detach. */
+					rc = state->deep_fsck(state, false);
+					if (rc)
+						debug(0, "Encountered issues during deep scan.");
+					else
+						info("cull_index fsck completed successfully.");
+				}
+				if (state->cleanup)
+					state->cleanup(state);
+				return rc;
+			}
+		}
+	}
+
 	info("About to bind cache");
 
 	/* now issue the bind command */
@@ -270,6 +315,8 @@ void read_cache_state(void)
 
 		if (strcmp(tok, "cull") == 0)
 			kernel.cull = strtoul(arg, NULL, 0);
+		else if (strcmp(tok, "fsck") == 0)
+			kernel.need_fsck |= strtoul(arg, NULL, 0);
 		else if (strcmp(tok, "brun") == 0)
 			kernel.brun = strtoull(arg, NULL, 16);
 		else if (strcmp(tok, "bcull") == 0)

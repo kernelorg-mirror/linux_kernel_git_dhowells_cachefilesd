@@ -51,6 +51,8 @@ void help(void)
 		"  -p <pidfile>\tWrite the PID into the file\n"
 		"  -f <configfile>\n"
 		"  -v\tPrint version and exit\n"
+		"  -c\tCheck cache consistency and exit\n"
+		"  -F\tForce a deep-scan.\n"
 		"\tRead the specified configuration file instead of"
 		" /etc/cachefiles.conf\n");
 
@@ -72,7 +74,7 @@ void parse_arguments(int argc, char *argv[])
 		version();
 
 	/* parse the arguments */
-	while (opt = getopt(argc, argv, "dsnf:p:v"),
+	while (opt = getopt(argc, argv, "dsnf:p:vFc"),
 	       opt != EOF
 	       ) {
 		switch (opt) {
@@ -99,6 +101,17 @@ void parse_arguments(int argc, char *argv[])
 		case 'p':
 			/* use a specific PID file */
 			cfg.pid_file = optarg;
+			break;
+
+		case 'c':
+			/* offline scanning mode.
+			 * Do not engage the kernel. */
+			cfg.scan_only = 1;
+			break;
+
+		case 'F':
+			/* Force a deep scan */
+			cfg.force_scan = 1;
 			break;
 
 		case 'v':

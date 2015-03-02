@@ -78,7 +78,9 @@ static int ncullable = 0;
 
 static bool cull;
 
+static struct cache_state *format_1_init_cache(const char *cache_root);
 static void open_cache(void);
+static void format_1_cachefilesd(struct cache_state *c_state) __attribute__((noreturn));
 static bool is_object_in_use(const char *filename);
 static void cull_file(const char *filename);
 static void build_cull_table(void);
@@ -90,6 +92,22 @@ static void destroy_unexpected_object(struct object *parent, struct dirent *de);
 static int get_dir_fd(struct object *dir);
 static void cull_object(struct object *object);
 static void cull_objects(void);
+
+struct cache_variant format_1_cache = {
+	.format		= 1,
+	.init_cache	= format_1_init_cache,
+	.cachefilesd	= format_1_cachefilesd,
+};
+
+static struct cache_state state;
+
+/*
+ * Initialise a format 1 cache
+ */
+static struct cache_state *format_1_init_cache(const char *cache_root)
+{
+	return &state;
+}
 
 /*****************************************************************************/
 /*
@@ -115,7 +133,8 @@ static void open_cache(void)
 /*
  * manage the cache
  */
-void format_1_cachefilesd(void)
+static __attribute__((noreturn))
+void format_1_cachefilesd(struct cache_state *c_state)
 {
 	sigset_t sigs, osigs;
 

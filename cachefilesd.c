@@ -95,7 +95,8 @@ static void write_pidfile(void)
  */
 int main(int argc, char *argv[])
 {
-	void (*cachefilesd)(void);
+	struct cache_variant *variant = &format_1_cache;
+	struct cache_state *state;
 	int nullfd, loop;
 
 	parse_arguments(argc, argv);
@@ -139,11 +140,13 @@ int main(int argc, char *argv[])
 
 	switch (kernel.format) {
 	case 1:
-		cachefilesd = format_1_cachefilesd;
+		variant = &format_1_cache;
 		break;
 	default:
 		error("Unsupported cache format %d reported by kernel\n", kernel.format);
 	}
+
+	info("Kernel is expecting a format %u cache", variant->format);
 
 	/* If we're only doing a scan, we don't keep the connection to the
 	 * kernel module open.  We needed it to find out what version of cache
@@ -191,12 +194,14 @@ int main(int argc, char *argv[])
 		free(cmd);
 	}
 
+	state = variant->init_cache(cfg.cache_root);
+
 	info("About to bind cache");
 
 	/* now issue the bind command */
 	if (write(cachefd, "bind", 4) < 0)
 		oserror("CacheFiles bind failed");
-
+	state->bound = true;
 	info("Bound cache");
 
 	signal(SIGTERM, sigterm);
@@ -220,14 +225,14 @@ int main(int argc, char *argv[])
 			signal(SIGTSTP, SIG_IGN);
 			setsid();
 			write_pidfile();
-			(*cachefilesd)();
+			variant->cachefilesd(state);
 
 		default:
 			break;
 		}
 	}
 	else {
-		(*cachefilesd)();
+		variant->cachefilesd(state);
 	}
 
 	exit(0);

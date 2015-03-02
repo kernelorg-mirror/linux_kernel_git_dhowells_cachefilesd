@@ -12,6 +12,26 @@ extern int cachefd, graveyardfd;
 extern bool jumpstart_scan, stop, reap;
 
 /*
+ * Basic cache state
+ */
+struct cache_state {
+	bool	need_fsck;
+	bool	bound;
+	int (*light_fsck)(struct cache_state *state);
+	int (*deep_fsck)(struct cache_state *state, bool nofork);
+	void (*cleanup)(struct cache_state *state);
+};
+
+/*
+ * Cache variant definition.
+ */
+struct cache_variant {
+	unsigned format;
+	struct cache_state *(*init_cache)(const char *cache_root);
+	void (*cachefilesd)(struct cache_state *state) __attribute__((noreturn));
+};
+
+/*
  * Daemon configuration
  */
 struct command {
@@ -27,6 +47,7 @@ struct config {
 	bool		no_daemonise;	/* Don't daemonise if true */
 	bool		dont_cull;	/* Don't ever cull if true */
 	bool		scan_only;	/* Only perform offline scan; don't talk to kernel */
+	bool		force_scan;	/* Force a deep scan */
 	unsigned	culltable_shift; /* log2(culltable_size) */
 	unsigned	culltable_size;	/* Number of entries in cull table */
 	char		*config_file;	/* Configuration file path */
@@ -48,6 +69,7 @@ extern struct config cfg;
 struct kernel_state {
 	unsigned long long brun, bcull, bstop, frun, fcull, fstop;
 	bool cull;
+	bool need_fsck;
 	unsigned format;
 };
 
@@ -65,7 +87,7 @@ extern void parse_arguments(int argc, char *argv[]);
 extern void parse_config_file(void);
 
 /* format_1.c */
-extern void format_1_cachefilesd(void) __attribute__((noreturn));
+extern struct cache_variant format_1_cache;
 
 /*
  * Branch prediction.
